@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+# linux-checkup: a friendly security checkup for Linux desktops.
+# https://github.com/Gonzz19/linux-checkup  ·  MIT License
+#
+# Read-only by default: it only looks. With --fix it explains each change,
+# asks before making it, and remembers how to undo it (--undo).
+# One file, standard library only, so you can read it before running it.
+
+import argparse
+import datetime as dt
+import glob
+import gzip
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import textwrap
+from dataclasses import asdict, dataclass, field
+from typing import List, Optional
+
+VERSION = "0.1.0"
+
+
+# ---------------------------------------------------------------- language
+
+def detect_lang():
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        value = os.environ.get(var)
+        if value:
+            return "es" if value.lower().startswith("es") else "en"
+    return "en"
+
+
+LANG = detect_lang()
+
+
+def T(en, es):
+    """Pick the message in the user's language."""
+    return es if LANG == "es" else en
+
+
+# ---------------------------------------------------------------- data
+
+@dataclass
+class Fix:
+    summary: str
+    commands: List[List[str]]
+    undo: List[List[str]] = field(default_factory=list)
+    root: bool = True
+
+
+@dataclass
+class Result:
+    id: str
+    title: str
+    status: str  # ok | warn | fail | info | skip
+    summary: str
+    why: str = ""
+    advice: str = ""
+    fix: Optional[Fix] = None
+
+
+@dataclass
+class Context:
+    family: str
+    pretty: str
+    laptop: bool
+    offline: bool
+    firewall: Optional[str]
+    ssh_units: List[str]
+
+
+# ---------------------------------------------------------------- helpers
+
+ENV_C = dict(os.environ, LC_ALL="C")
+
+
+def run(cmd, timeout=30):
+    """Run a command and return (returncode, stdout, stderr); never raises."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=ENV_C)
+        return p.returncode, p.stdout, p.stderr
+    except OSError:
+        return 127, "", ""
+    except subprocess.TimeoutExpired:
+        return 124, "", ""
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def active_units(*units):
+    found = []
+    for unit in units:
+        _, out, _ = run(["systemctl", "is-active", unit])
+        if out.strip() == "active":
+            found.append(unit)
+    return found
+
+
+def parse_os_release(text):
+    info = {}
+    for line in (text or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            info[key.strip()] = value.strip().strip('"').strip("'")
+    return info
+
+
+def distro_family(osr):
+    ids = {osr.get("ID", "")} | set(osr.get("ID_LIKE", "").split())
+    if "arch" in ids:
+        return "arch"
+    if ids & {"debian", "ubuntu"}:
+        return "debian"
+    return "other"
+
+
+def is_laptop():
+    if glob.glob("/sys/class/power_supply/BAT*"):
+        return True
+    chassis = (read("/sys/class/dmi/id/chassis_type") or "").strip()
+    return chassis in {"8", "9", "10", "14", "31", "32"}
+
+
+def parse_time(text):
+    text = " ".join((text or "").split())
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            t = dt.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        return t if t.tzinfo else t.astimezone()
+    return None
+
+
+# ---------------------------------------------------------------- firewall
+
+def ufw_enabled(conf_text):
+    return bool(re.search(r"^\s*ENABLED\s*=\s*yes\b", conf_text or "", re.M))
+
+
+def detect_firewall():
+    # On Ubuntu ufw.service is "active" even when ufw is off, so both must hold.
+    if ufw_enabled(read("/etc/ufw/ufw.conf")) and active_units("ufw"):
+        return "ufw"
+    for unit in ("firewalld", "nftables"):
+        if active_units(unit):
+            return unit
+    return None
+
+
+def check_firewall(ctx):
+    title = "Firewall"
+    if ctx.firewall:
+        return Result("firewall", title, "ok",
+                      T(f"{ctx.firewall} is active", f"{ctx.firewall} está activo"))
+    fix = None
+    if ctx.family in ("arch", "debian"):
+        cmds = []
+        if not shutil.which("ufw"):
+            cmds.append(["pacman", "-S", "--needed", "--noconfirm", "ufw"]
+                        if ctx.family == "arch" else ["apt-get", "install", "-y", "ufw"])
+        cmds += [["ufw", "default", "deny", "incoming"],
+                 ["ufw", "default", "allow", "outgoing"]]
+        if ctx.ssh_units:
+            cmds.append(["ufw", "allow", "ssh"])  # don't cut off remote access
+        cmds.append(["ufw", "--force", "enable"])
+        undo = [["ufw", "disable"]]
+        _, out, _ = run(["systemctl", "is-enabled", "ufw"])
+        if out.strip() != "enabled":
+            cmds.append(["systemctl", "enable", "--now", "ufw"])
+            undo.append(["systemctl", "disable", "--now", "ufw"])
+        fix = Fix(T("Turn on ufw: block incoming connections, allow outgoing ones.",
+                    "Prender ufw: bloquear las conexiones entrantes y dejar salir todo."),
+                  cmds, undo)
+    return Result(
+        "firewall", title, "fail",
+        T("No active firewall", "No hay ningún firewall activo"),
+        why=T("Any program that opens a port is reachable by every device on your "
+              "network, including strangers on café or airport Wi-Fi.",
+              "Cualquier programa que abra un puerto queda accesible para todos los "
+              "dispositivos de la red, incluidos desconocidos en el WiFi de un bar o "
+              "un aeropuerto."),
+        fix=fix)
+
+
+# ---------------------------------------------------------------- updates
+
+def parse_pacman_last_upgrade(log_text):
+    last = None
+    for line in (log_text or "").splitlines():
+        if "starting full system upgrade" in line:
+            m = re.match(r"\[([^\]]+)\]", line)
+            if m:
+                last = m.group(1)
+    return parse_time(last) if last else None
+
+
+def parse_apt_last_upgrade(texts):
+    last = None
+    for text in texts:
+        for block in re.split(r"\n\s*\n", text or ""):
+            if not re.search(r"^Upgrade:", block, re.M):
+                continue
+            m = re.search(r"^Start-Date:\s*(.+)$", block, re.M)
+            t = parse_time(m.group(1)) if m else None
+            if t and (last is None or t > last):
+                last = t
+    return last
+
+
+def apt_history_texts():
+    texts = [read("/var/log/apt/history.log") or ""]
+    for path in sorted(glob.glob("/var/log/apt/history.log.*.gz"))[:3]:
+        try:
+            with gzip.open(path, "rt", errors="replace") as f:
+                texts.append(f.read())
+        except OSError:
+            pass
+    return texts
+
+
+def count_apt_upgradable(text):
+    pkgs = [l for l in (text or "").splitlines() if "[upgradable from" in l]
+    security = [l for l in pkgs if "-security" in l.split()[0]]
+    return len(pkgs), len(security)
+
+
+def check_updates(ctx):
+    title = T("System updates", "Actualizaciones")
+    pending = security = None
+    auto = False
+    if ctx.family == "arch":
+        last = parse_pacman_last_upgrade(read("/var/log/pacman.log"))
+        if not ctx.offline and shutil.which("checkupdates"):
+            rc, out, _ = run(["checkupdates"], timeout=120)
+            if rc == 0:
+                pending = len([l for l in out.splitlines() if l.strip()])
+            elif rc == 2:  # checkupdates: no updates
+                pending = 0
+        fix = Fix(T("Update the whole system (pacman -Syu). It shows the list and asks "
+                    "before installing.",
+                    "Actualizar todo el sistema (pacman -Syu). Te muestra la lista y "
+                    "pregunta antes de instalar."),
+                  [["pacman", "-Syu"]])
+    elif ctx.family == "debian":
+        last = parse_apt_last_upgrade(apt_history_texts())
+        if shutil.which("apt"):
+            rc, out, _ = run(["apt", "list", "--upgradable"])
+            if rc == 0:
+                pending, security = count_apt_upgradable(out)
+        auto = bool(re.search(r'Unattended-Upgrade\s+"1"',
+                              read("/etc/apt/apt.conf.d/20auto-upgrades") or ""))
+        fix = Fix(T("Update the whole system (apt). It shows the list and asks before "
+                    "installing.",
+                    "Actualizar todo el sistema (apt). Te muestra la lista y pregunta "
+                    "antes de instalar."),
+                  [["apt-get", "update"], ["apt-get", "upgrade"]])
+    else:
+        return Result("updates", title, "skip",
+                      T("Not supported on this distribution yet",
+                        "Todavía no está soportado en esta distribución"))
+
+    days = (dt.datetime.now().astimezone() - last).days if last else None
+    parts = []
+    if days is None:
+        parts.append(T("no full upgrade found in the logs",
+                       "no encontré ninguna actualización completa en los registros"))
+    elif days == 0:
+        parts.append(T("last full upgrade today", "última actualización completa hoy"))
+    else:
+        parts.append(T(f"last full upgrade {days} day{'s' if days > 1 else ''} ago",
+                       f"última actualización completa hace {days} día{'s' if days > 1 else ''}"))
+    if pending:
+        parts.append(T(f"{pending} packages waiting", f"{pending} paquetes pendientes"))
+    if security:
+        parts.append(T(f"{security} of them security fixes",
+                       f"{security} son de seguridad"))
+    if auto:
+        parts.append(T("automatic security updates on",
+                       "actualizaciones automáticas de seguridad activadas"))
+    summary = ", ".join(parts)
+    summary = summary[0].upper() + summary[1:]
+
+    if ctx.family == "arch" and pending == 0:
+        status = "ok"
+    elif days is None or days > 30:
+        status = "warn" if auto else "fail"
+    elif days > 14 or security:
+        status = "warn"
+    else:
+        status = "ok"
+    return Result(
+        "updates", title, status, summary,
+        why=T("Most attacks use security holes that were already fixed. Updating "
+              "closes them.",
+              "La mayoría de los ataques usan agujeros que ya fueron arreglados. "
+              "Actualizar los cierra.") if status != "ok" else "",
+        fix=fix if status != "ok" else None)
+
+
+# ---------------------------------------------------------------- encryption
+
+def mount_source(mountpoint):
+    rc, out, _ = run(["findmnt", "-n", "-o", "SOURCE", mountpoint])
+    if rc != 0 or not out.strip():
+        return None
+    return out.strip().splitlines()[0].split("[")[0]  # btrfs: /dev/x[/@]
+
+
+def device_encrypted(device):
+    rc, out, _ = run(["lsblk", "-s", "-n", "-o", "TYPE", device])
+    if rc != 0:
+        return None
+    return "crypt" in out.split()
+
+
+def check_encryption(ctx):
+    title = T("Disk encryption", "Cifrado del disco")
+    checked, plain = [], []
+    for mountpoint in ("/", "/home"):
+        source = mount_source(mountpoint)
+        if not source or not source.startswith("/dev/"):
+            continue
+        encrypted = device_encrypted(source)
+        if encrypted is None:
+            continue
+        checked.append(mountpoint)
+        if not encrypted:
+            plain.append(mountpoint)
+    if not checked:
+        return Result("encryption", title, "skip",
+                      T("Couldn't tell how the disk is set up",
+                        "No pude ver cómo está armado el disco"))
+    if not plain:
+        return Result("encryption", title, "ok",
+                      T("Your system disk is encrypted", "El disco del sistema está cifrado"))
+    if ctx.laptop:
+        why = T("If this laptop is lost or stolen, anyone can take out the disk and "
+                "read your files, browser sessions and saved passwords, without "
+                "knowing your password.",
+                "Si perdés o te roban la notebook, cualquiera puede sacar el disco y "
+                "leer tus archivos, sesiones del navegador y contraseñas guardadas, "
+                "sin saber tu contraseña.")
+    else:
+        why = T("Anyone who takes the computer or its disk can read every file on it.",
+                "Cualquiera que se lleve la compu o el disco puede leer todos los "
+                "archivos.")
+    return Result(
+        "encryption", title, "warn" if ctx.laptop else "info",
+        T(f"Not encrypted: {', '.join(plain)}", f"Sin cifrar: {', '.join(plain)}"),
+        why=why,
+        advice=T("Encryption can't be safely turned on in place; it's chosen when "
+                 "installing. Next time, tick \"Encrypt the disk\" (LUKS) in the "
+                 "installer. Until then, keep backups of what matters.",
+                 "El cifrado no se puede activar de forma segura sobre un sistema ya "
+                 "instalado: se elige al instalar. La próxima vez, marcá \"Cifrar el "
+                 "disco\" (LUKS) en el instalador. Mientras tanto, tené copias de lo "
+                 "importante."))
+
+
+# ---------------------------------------------------------------- ssh
+
+def parse_sshd_config(path, base="/etc/ssh"):
+    """Effective sshd settings: first value wins, Include is followed in place,
+    and a Match block ends the global section of its file."""
+    values, unreadable = {}, []
+
+    def process(file, depth):
+        text = read(file)
+        if text is None:
+            unreadable.append(file)
+            return
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = re.split(r"[\s=]+", line, maxsplit=1)
+            key = parts[0].lower()
+            value = parts[1].strip() if len(parts) > 1 else ""
+            if key == "match":
+                return
+            if key == "include":
+                if depth < 8:
+                    for pattern in value.split():
+                        if not os.path.isabs(pattern):
+                            pattern = os.path.join(base, pattern)
+                        for f in sorted(glob.glob(pattern)):
+                            process(f, depth + 1)
+                continue
+            values.setdefault(key, value.split()[0].lower() if value else "")
+
+    process(path, 0)
+    return values, unreadable
+
+
+def ssh_password_login(values):
+    password = values.get("passwordauthentication", "yes") != "no"
+    kbd = values.get("kbdinteractiveauthentication",
+                     values.get("challengeresponseauthentication", "yes")) != "no"
+    return password or (kbd and values.get("usepam", "no") == "yes")
+
+
+def check_ssh(ctx):
+    title = T("SSH server", "Servidor SSH")
+    if not ctx.ssh_units:
+        return Result("ssh", title, "ok",
+                      T("Not running: nobody can log in to this computer remotely",
+                        "No está corriendo: nadie puede entrar a esta compu de forma "
+                        "remota"))
+    values, unreadable = parse_sshd_config("/etc/ssh/sshd_config")
+    password = ssh_password_login(values)
+    root = values.get("permitrootlogin") == "yes"
+    note = T(" (some config files couldn't be read)",
+             " (no pude leer algunos archivos de configuración)") if unreadable else ""
+    if not (password or root):
+        return Result("ssh", title, "info",
+                      T("Running, keys only (no passwords)",
+                        "Corriendo, solo con llaves (sin contraseñas)") + note,
+                      advice=T("If you don't use it, turning it off is even safer.",
+                               "Si no lo usás, apagarlo es todavía más seguro."))
+    issues = []
+    if password:
+        issues.append(T("accepts passwords", "acepta contraseñas"))
+    if root:
+        issues.append(T("allows logging in as root", "permite entrar como root"))
+    fix = None
+    if not os.environ.get("SSH_CONNECTION"):  # never cut off the session we run in
+        fix = Fix(T("Turn the SSH server off and keep it off (only if you don't connect "
+                    "to this computer from somewhere else).",
+                    "Apagar el servidor SSH y que no vuelva a arrancar (solo si no te "
+                    "conectás a esta compu desde otro lado)."),
+                  [["systemctl", "disable", "--now", u] for u in ctx.ssh_units],
+                  [["systemctl", "enable", "--now", u] for u in ctx.ssh_units])
+    return Result(
+        "ssh", title, "warn",
+        T("Running and ", "Corriendo y ") + T(" and ", " y ").join(issues) + note,
+        why=T("Anyone who can reach this computer can try to guess the password, and "
+              "bots try thousands per minute.",
+              "Cualquiera que llegue a esta compu puede intentar adivinar la "
+              "contraseña, y hay bots que prueban miles por minuto."),
+        advice=T("If you use it: set up SSH keys, then put \"PasswordAuthentication no\" "
+                 "in /etc/ssh/sshd_config.d/50-no-passwords.conf.",
+                 "Si lo usás: configurá llaves SSH y después poné \"PasswordAuthentication "
+                 "no\" en /etc/ssh/sshd_config.d/50-no-passwords.conf."),
+        fix=fix)
+
+
+# ---------------------------------------------------------------- open ports
+
+# Client-side or discovery traffic every desktop has; not worth reporting.
+BENIGN_UDP = {68, 546, 5353, 5355}
+
+
+def parse_ss(text):
+    sockets = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        addr, _, port = parts[4].rpartition(":")
+        addr = addr.strip("[]").split("%")[0]
+        proc = re.search(r'users:\(\("([^"]+)"', line)
+        sockets.append({"proto": parts[0], "addr": addr,
+                        "port": int(port) if port.isdigit() else port,
+                        "process": proc.group(1) if proc else None})
+    return sockets
+
+
+def is_exposed(addr):
+    if addr in ("*", "0.0.0.0", "::"):
+        return True
+    try:
+        return not ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return True
+
+
+def describe_port(proto, port, process):
+    label = process
+    if not label:
+        try:
+            label = socket.getservbyport(port, proto)
+        except (OSError, TypeError):
+            label = None
+    return f"{port}/{proto}" + (f" ({label})" if label else "")
+
+
+def check_ports(ctx):
+    title = T("Open ports", "Puertos abiertos")
+    rc, out, _ = run(["ss", "-H", "-tulnp"])
+    if rc != 0:
+        return Result("ports", title, "skip",
+                      T("Couldn't list open ports", "No pude listar los puertos abiertos"))
+    seen = {}
+    for s in parse_ss(out):
+        if not is_exposed(s["addr"]):
+            continue
+        if s["proto"] == "udp" and s["port"] in BENIGN_UDP:
+            continue
+        key = (s["proto"], s["port"])
+        if key not in seen or (s["process"] and not seen[key]):
+            seen[key] = s["process"]
+    if not seen:
+        return Result("ports", title, "ok",
+                      T("Nothing is waiting for connections from the network",
+                        "Nada está esperando conexiones desde la red"))
+    listing = ", ".join(describe_port(proto, port, proc)
+                        for (proto, port), proc in sorted(
+                            seen.items(),
+                            key=lambda kv: (str(kv[0][1]).zfill(5), kv[0][0])))
+    if ctx.firewall:
+        return Result(
+            "ports", title, "info",
+            T(f"Listening on the network: {listing}",
+              f"Esperando conexiones de la red: {listing}"),
+            advice=T("Your firewall blocks these unless you allowed them. Close any you "
+                     "don't recognize.",
+                     "El firewall los bloquea salvo que los hayas permitido. Cerrá los "
+                     "que no reconozcas."))
+    return Result(
+        "ports", title, "warn",
+        T(f"Reachable from the network: {listing}",
+          f"Accesibles desde la red: {listing}"),
+        why=T("With no firewall, any device on your network can connect to these "
+              "programs.",
+              "Sin firewall, cualquier dispositivo de tu red puede conectarse a estos "
+              "programas."),
+        advice=T("Turning on the firewall (see above) blocks them.",
+                 "Prender el firewall (ver arriba) los bloquea."))
+
+
+# ---------------------------------------------------------------- docker
+
+def parse_docker_ports(text):
+    found = []
+    for line in (text or "").splitlines():
+        name, _, ports = line.partition("\t")
+        for m in re.finditer(r"(?:0\.0\.0\.0|\[::\]|::):(\d+)->\d+/(tcp|udp)", ports):
+            item = (name, int(m.group(1)), m.group(2))
+            if item not in found:
+                found.append(item)
+    return found
+
+
+def check_docker(ctx):
+    if not shutil.which("docker") or not active_units("docker"):
+        return None
+    title = "Docker"
+    rc, out, _ = run(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"], timeout=15)
+    if rc != 0:
+        return Result("docker", title, "skip",
+                      T("Couldn't list containers (no permission?)",
+                        "No pude listar los contenedores (¿falta permiso?)"))
+    published = parse_docker_ports(out)
+    if not published:
+        return Result("docker", title, "ok",
+                      T("No container opens ports to the network",
+                        "Ningún contenedor abre puertos a la red"))
+    listing = ", ".join(f"{port}/{proto} ({name})" for name, port, proto in published)
+    return Result(
+        "docker", title, "warn",
+        T(f"Containers open ports to the whole network: {listing}",
+          f"Hay contenedores que abren puertos a toda la red: {listing}"),
+        why=T("Docker writes its own firewall rules, so these ports are reachable even "
+              "when ufw says they're blocked.",
+              "Docker escribe sus propias reglas de firewall, así que estos puertos "
+              "quedan accesibles aunque ufw diga que están bloqueados."),
+        advice=T("Publish them only for this computer: -p 127.0.0.1:8080:80 instead of "
+                 "-p 8080:80 (same in docker-compose).",
+                 "Publicalos solo para esta compu: -p 127.0.0.1:8080:80 en vez de "
+                 "-p 8080:80 (igual en docker-compose)."))
+
+
+# ---------------------------------------------------------------- screen lock
+
+def gsettings_get(schema, key):
+    rc, out, _ = run(["gsettings", "get", schema, key])
+    return out.strip() if rc == 0 else None
+
+
+def parse_uint(text):
+    m = re.search(r"(\d+)\s*$", text or "")
+    return int(m.group(1)) if m else None
+
+
+LOCK_WHY = ("If you step away, anyone nearby can use your open session: email, "
+            "accounts, files.",
+            "Si te levantás un momento, cualquiera puede usar tu sesión abierta: "
+            "mails, cuentas, archivos.")
+
+
+def check_lock_gsettings(title, screensaver, session):
+    lock = gsettings_get(screensaver, "lock-enabled")
+    idle = parse_uint(gsettings_get(session, "idle-delay"))
+    if lock is None or idle is None:
+        return Result("lock", title, "skip",
+                      T("Couldn't read the desktop settings",
+                        "No pude leer la configuración del escritorio"))
+    if lock == "true" and idle:
+        return Result("lock", title, "ok",
+                      T(f"Locks after {max(idle // 60, 1)} min idle",
+                        f"Se bloquea después de {max(idle // 60, 1)} min sin uso"))
+    cmds, undo = [], []
+    if lock != "true":
+        cmds.append(["gsettings", "set", screensaver, "lock-enabled", "true"])
+        undo.append(["gsettings", "set", screensaver, "lock-enabled", lock])
+    if not idle:
+        cmds.append(["gsettings", "set", session, "idle-delay", "300"])
+        undo.append(["gsettings", "set", session, "idle-delay", str(idle)])
+    return Result(
+        "lock", title, "warn",
+        T("The screen never locks by itself", "La pantalla nunca se bloquea sola"),
+        why=T(*LOCK_WHY),
+        fix=Fix(T("Lock the screen after 5 minutes idle.",
+                  "Bloquear la pantalla después de 5 minutos sin uso."),
+                cmds, undo, root=False))
+
+
+def check_lock(ctx):
+    title = T("Screen lock", "Bloqueo de pantalla")
+    if os.geteuid() == 0:
+        return Result("lock", title, "skip",
+                      T("Run without sudo to check this",
+                        "Corré sin sudo para revisar esto"))
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if not desktop:
+        return Result("lock", title, "skip",
+                      T("No desktop session found", "No encontré una sesión de escritorio"))
+    if "cinnamon" in desktop and shutil.which("gsettings"):
+        return check_lock_gsettings(title, "org.cinnamon.desktop.screensaver",
+                                    "org.cinnamon.desktop.session")
+    if any(d in desktop for d in ("gnome", "unity", "ubuntu", "budgie", "pop")) \
+            and shutil.which("gsettings"):
+        return check_lock_gsettings(title, "org.gnome.desktop.screensaver",
+                                    "org.gnome.desktop.session")
+    if "kde" in desktop:
+        reader = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+        writer = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+        if reader and writer:
+            base = ["--file", "kscreenlockerrc", "--group", "Daemon"]
+            _, out, _ = run([reader] + base + ["--key", "Autolock", "--default", "true"])
+            _, mins, _ = run([reader] + base + ["--key", "Timeout", "--default", "5"])
+            if out.strip() != "false":
+                return Result("lock", title, "ok",
+                              T(f"Locks after {mins.strip()} min idle",
+                                f"Se bloquea después de {mins.strip()} min sin uso"))
+            writer = os.path.basename(writer)
+            return Result(
+                "lock", title, "warn",
+                T("The screen never locks by itself", "La pantalla nunca se bloquea sola"),
+                why=T(*LOCK_WHY),
+                fix=Fix(T("Turn on the automatic screen lock.",
+                          "Activar el bloqueo automático de pantalla."),
+                        [[writer] + base + ["--key", "Autolock", "--type", "bool", "true"]],
+                        [[writer] + base + ["--key", "Autolock", "--type", "bool", "false"]],
+                        root=False))
+    for name, daemon in (("hyprland", "hypridle"), ("sway", "swayidle")):
+        if name in desktop:
+            rc, _, _ = run(["pgrep", "-x", daemon])
+            if rc == 0:
+                return Result("lock", title, "ok",
+                              T(f"{daemon} is running", f"{daemon} está corriendo"),
+                              advice=T("Make sure it starts your screen locker.",
+                                       "Fijate que llame a tu bloqueador de pantalla."))
+            return Result(
+                "lock", title, "warn",
+                T(f"{daemon} isn't running, so the screen never locks by itself",
+                  f"{daemon} no está corriendo, así que la pantalla nunca se bloquea sola"),
+                why=T(*LOCK_WHY),
+                advice=T(f"Install {daemon} and start it from your config.",
+                         f"Instalá {daemon} y arrancalo desde tu configuración."))
+    return Result("lock", title, "skip",
+                  T(f"Not supported on {desktop} yet",
+                    f"Todavía no está soportado en {desktop}"))
+
+
+CHECKS = [check_firewall, check_ports, check_docker, check_ssh,
+          check_updates, check_encryption, check_lock]
+
+
+# ---------------------------------------------------------------- output
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+SYMBOL = {"ok": "✔", "warn": "⚠", "fail": "✘", "info": "•", "skip": "–"}
+COLOR = {"ok": "32", "warn": "33", "fail": "31", "info": "36", "skip": "2"}
+
+
+def paint(code, text):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def print_report(ctx, results):
+    width = min(shutil.get_terminal_size((90, 20)).columns, 100)
+    kind = T("laptop", "notebook") if ctx.laptop else T("desktop", "escritorio")
+    print(paint("1", f"linux-checkup {VERSION}") + f" · {ctx.pretty} · {kind}")
+    print(paint("2", T("Read-only: nothing changes unless you run --fix.",
+                       "Solo mira: no cambia nada salvo que uses --fix.")))
+    print()
+    label = max(len(r.title) for r in results) + 2
+    indent = " " * (4 + label)
+    for r in results:
+        head = f"  {paint(COLOR[r.status], SYMBOL[r.status])} {r.title.ljust(label)}"
+        body = textwrap.wrap(r.summary, width - len(indent)) or [""]
+        print(head + body[0])
+        for line in body[1:]:
+            print(indent + line)
+        for prefix, text in ((T("Why: ", "Por qué: "), r.why),
+                             (T("Tip: ", "Consejo: "), r.advice)):
+            if text:
+                for line in textwrap.wrap(prefix + text, width - len(indent)):
+                    print(indent + paint("2", line))
+    problems = [r for r in results if r.status in ("warn", "fail")]
+    fixable = [r for r in problems if r.fix]
+    print()
+    if not problems:
+        print(paint("32", T("All good. Nothing to fix.", "Todo bien. No hay nada que arreglar.")))
+        return
+    n = len(problems)
+    line = T(f"{n} thing{'s' if n > 1 else ''} to look at.",
+             f"{n} cosa{'s' if n > 1 else ''} para revisar.")
+    if fixable:
+        line += " " + T(f"{len(fixable)} can be fixed with: linux-checkup --fix",
+                        f"{len(fixable)} se puede{'n' if len(fixable) > 1 else ''} "
+                        "arreglar con: linux-checkup --fix")
+    print(line)
+
+
+# ---------------------------------------------------------------- fixing
+
+def ask(question):
+    try:
+        answer = input(f"{question} [{T('y/N', 's/N')}] ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes", "s", "si", "sí")
+
+
+def with_sudo(cmd, root):
+    return ["sudo"] + cmd if root and os.geteuid() != 0 else cmd
+
+
+def state_file():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "linux-checkup", "undo.json")
+
+
+def load_undo():
+    try:
+        return json.loads(read(state_file()) or "[]")
+    except ValueError:
+        return []
+
+
+def save_undo(entries):
+    path = state_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=1, ensure_ascii=False)
+
+
+def run_commands(commands, root):
+    """Run commands in order, live; return how many succeeded."""
+    done = 0
+    for cmd in commands:
+        full = with_sudo(cmd, root)
+        print(paint("2", "  $ " + shlex.join(full)))
+        try:
+            rc = subprocess.run(full).returncode
+        except OSError as e:
+            print(paint("31", f"  {e}"))
+            return done
+        if rc != 0:
+            print(paint("31", T(f"  Failed (exit code {rc}).", f"  Falló (código {rc}).")))
+            return done
+        done += 1
+    return done
+
+
+def apply_fixes(results):
+    todo = [r for r in results if r.fix and r.status in ("warn", "fail")]
+    if not todo:
+        print(T("Nothing to fix automatically.", "No hay nada para arreglar automáticamente."))
+        return
+    undo_entries = load_undo()
+    for r in todo:
+        print()
+        print(paint("1", f"{r.title}: ") + r.summary)
+        print("  " + r.fix.summary)
+        for cmd in r.fix.commands:
+            print(paint("2", "    " + shlex.join(with_sudo(cmd, r.fix.root))))
+        print(paint("2", "  " + (T("Can be undone with: linux-checkup --undo",
+                                   "Se puede deshacer con: linux-checkup --undo")
+                                 if r.fix.undo else
+                                 T("This one can't be undone automatically.",
+                                   "Esto no se puede deshacer automáticamente."))))
+        if not ask("  " + T("Do it?", "¿Lo hago?")):
+            continue
+        done = run_commands(r.fix.commands, r.fix.root)
+        if done and r.fix.undo:
+            undo_entries.append({"id": r.id, "title": r.title,
+                                 "when": dt.datetime.now().isoformat(timespec="minutes"),
+                                 "commands": r.fix.undo, "root": r.fix.root})
+            save_undo(undo_entries)
+        if done == len(r.fix.commands):
+            print(paint("32", "  " + T("Done.", "Listo.")))
+
+
+def undo_flow():
+    entries = load_undo()
+    if not entries:
+        print(T("Nothing to undo.", "No hay nada para deshacer."))
+        return 0
+    for entry in reversed(list(entries)):
+        print()
+        print(paint("1", entry["title"]) + paint("2", f" ({entry['when']})"))
+        for cmd in entry["commands"]:
+            print(paint("2", "    " + shlex.join(with_sudo(cmd, entry["root"]))))
+        if not ask("  " + T("Undo this?", "¿Lo deshago?")):
+            continue
+        if run_commands(entry["commands"], entry["root"]) == len(entry["commands"]):
+            entries.remove(entry)
+            save_undo(entries)
+            print(paint("32", "  " + T("Undone.", "Deshecho.")))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def build_context(offline):
+    osr = parse_os_release(read("/etc/os-release"))
+    return Context(
+        family=distro_family(osr),
+        pretty=osr.get("PRETTY_NAME", "Linux"),
+        laptop=is_laptop(),
+        offline=offline,
+        firewall=detect_firewall(),
+        ssh_units=active_units("sshd.service", "ssh.service", "sshd.socket", "ssh.socket"))
+
+
+def main(argv=None):
+    global LANG
+    parser = argparse.ArgumentParser(
+        prog="linux-checkup",
+        description="A friendly security checkup for Linux desktops.")
+    parser.add_argument("--fix", action="store_true",
+                        help="offer to fix what it finds, asking before each change")
+    parser.add_argument("--undo", action="store_true",
+                        help="undo changes made with --fix")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--offline", action="store_true",
+                        help="skip checks that need the internet")
+    parser.add_argument("--lang", choices=["en", "es"], help="output language")
+    parser.add_argument("--version", action="version", version=f"linux-checkup {VERSION}")
+    args = parser.parse_args(argv)
+    if args.lang:
+        LANG = args.lang
+
+    if args.undo:
+        return undo_flow()
+
+    if sys.stdout.isatty() and not args.json:
+        print(paint("2", T("Checking…", "Revisando…")), end="\r", flush=True)
+    ctx = build_context(args.offline)
+    results = [r for r in (check(ctx) for check in CHECKS) if r]
+
+    if args.json:
+        print(json.dumps({"version": VERSION, "system": ctx.pretty,
+                          "results": [asdict(r) for r in results]},
+                         indent=1, ensure_ascii=False))
+    else:
+        print_report(ctx, results)
+        if os.geteuid() == 0:
+            print(paint("2", T("Tip: no need for sudo; it asks only when fixing something.",
+                               "Consejo: no hace falta sudo; lo pide solo al arreglar algo.")))
+    if args.fix:
+        apply_fixes(results)
+        return 0
+    return 1 if any(r.status in ("warn", "fail") for r in results) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
