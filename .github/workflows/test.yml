@@ -1,0 +1,29 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "ubuntu:22.04", "debian:12", "archlinux:latest"]
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install tools
+        run: |
+          if command -v pacman >/dev/null; then
+            pacman -Sy --noconfirm --needed git python iproute2 util-linux
+          else
+            apt-get update -qq && apt-get install -y -qq git python3 iproute2
+          fi
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Smoke run
+        run: |
+          python3 linux-checkup --offline --lang en || [ $? -eq 1 ]
+          python3 linux-checkup --offline --json | python3 -m json.tool > /dev/null
